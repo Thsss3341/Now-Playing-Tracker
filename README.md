@@ -24,7 +24,9 @@ Hover over the tray icon to see the current song. Click it for the menu:
 | Open history | Opens `history.csv` (works in Excel) |
 | Open last song details | Opens `now_playing.json` in Notepad |
 | Open data folder | Opens the folder holding the files |
-| Online lookup | Turns the track number / year / link lookup on or off |
+| Use my library edits | Reads your own tags (track #, disc, genre, year, composer) from Apple Music's library file. The label shows the library status |
+| Choose library file… | Pick `Library.musicdb` yourself, if it isn't found automatically |
+| Online lookup | Turns the store lookup (music.apple.com link) on or off |
 | Start with Windows | Runs the app when you sign in (per-user, no admin needed) |
 | Pause tracking | Stops recording until you switch it back on |
 | Debug log | Writes everything Windows reports to `debug.log` |
@@ -59,6 +61,7 @@ All files go in the same folder as the `.exe`. If that folder isn't writable, fo
 **`history.csv`**: one row per song. Columns: played at, title, artist, album, album artist, track #, tracks on album, disc #, duration, last position, last state, genre, year, Apple Music link. *Last state* is `finished` or `skipped` for songs you moved past, or `playing` / `paused` / `closed` for the last one. The newest row is updated as you listen. If the file is open in Excel, new rows wait in memory and are written once it's closed.
 
 **`settings.ini`**: the menu toggles, plus:
+- `library_path=`: the full path of `Library.musicdb`. Leave it empty to look in `Music\Apple Music\Apple Music Library.musiclibrary\` in your Music folder.
 - `country=`: the store country for the lookup (`us`, `gb`, `jp`, `tw`, …). Leave it empty to use your Windows region.
 - `app_filter=`: which media app to follow. The default is `AppleMusic`.
 
@@ -69,7 +72,14 @@ All files go in the same folder as the `.exe`. If that folder isn't writable, fo
 Apple Music reports what it's playing to Windows' media controls, the same feed behind the volume/media pop-up and the lock screen. This feed is exposed through the *System Media Transport Controls* API. The app subscribes to that feed's change events for Apple Music's session and reads title, artist, album, play state and position.
 
 - Apple Music has been seen putting `Artist — Album` into the artist field and leaving the album empty. The app splits that apart and keeps the original text under `track.raw`.
-- Windows doesn't provide the track number. With **online lookup** on, each new song is looked up on Apple's public iTunes Search API to get the track number, disc, year and a direct link. Only the song title, artist and album are sent. Turn it off in the menu to stay fully offline.
+- Apple Music sends Windows your edited title, artist and album, but never the track number, disc, genre or year. So the app reads those from Apple Music's library file, `Library.musicdb`:
+  - The file is read-only to this app. It is re-read only when it changes on disk, which takes a fraction of a second.
+  - The playing song is matched by title, the reported "Artist — Album" text, and length.
+  - When a song matches, your tags replace what Windows reported. For example, a song with no artist shows the album instead of a wrongly split artist. `track.library` says `matched`, or why not.
+  - The file is encrypted and compressed in an undocumented format, which others worked out for the Mac app. A future Apple Music update could change it. The app then shows "couldn't read" and carries on without it.
+  - Apple Music may not save edits to the file straight away, so a just-edited song can show the old tags until the file is updated.
+  - Only song fields are read; the account details the file also holds are ignored.
+- Without a library match, with **online lookup** on, each new song is looked up on Apple's public iTunes Search API to get the track number, disc, year and a direct link. Only the song title, artist and album are sent. Turn it off in the menu to stay fully offline.
   - If a search by title misses, for example with long Japanese titles, the app fetches the album's or the artist's song list and finds the title there.
   - The album Apple Music reports is always kept. If the store only has the song on a different release, such as a single instead of a soundtrack, you still get the song link, but not that release's track number. `track.lookup` then says `song found on another release: …`.
 - When nothing is loaded, Apple Music reports the title "Not Playing". That placeholder is ignored.
@@ -98,4 +108,8 @@ rustup target add x86_64-pc-windows-gnu && sudo apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-`cargo test` runs the platform-independent tests (song parsing, CSV/JSON storage, lookup matching, settings) on any OS.
+`cargo test` runs the platform-independent tests (song parsing, library file reading, CSV/JSON storage, lookup matching, settings) on any OS. To check against a real library file:
+
+```bash
+NPT_LIBRARY=/path/to/Library.musicdb cargo test real_library -- --ignored --nocapture
+```

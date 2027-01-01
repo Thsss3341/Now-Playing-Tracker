@@ -15,6 +15,10 @@ pub struct Settings {
     pub country: String,
     /// Media sessions whose app id contains this text (case-insensitive) are tracked.
     pub app_filter: String,
+    /// Read your edited details (track number, genre, year, …) from Apple Music's library file.
+    pub read_library: bool,
+    /// Full path of Library.musicdb. Empty = look in the usual place.
+    pub library_path: String,
 }
 
 impl Default for Settings {
@@ -24,6 +28,8 @@ impl Default for Settings {
             debug_log: false,
             country: String::new(),
             app_filter: "AppleMusic".into(),
+            read_library: true,
+            library_path: String::new(),
         }
     }
 }
@@ -60,6 +66,8 @@ impl Settings {
                 "debug_log" => self.debug_log = b,
                 "country" => self.country = v.to_ascii_lowercase(),
                 "app_filter" if !v.is_empty() => self.app_filter = v.to_string(),
+                "read_library" => self.read_library = b,
+                "library_path" => self.library_path = v.trim_matches('"').to_string(),
                 _ => {}
             }
         }
@@ -79,8 +87,14 @@ impl Settings {
              country={}\r\n\
              \r\n\
              ; Track media sessions whose app id contains this text.\r\n\
-             app_filter={}\r\n",
-            self.online_lookup, self.debug_log, self.country, self.app_filter
+             app_filter={}\r\n\
+             \r\n\
+             ; Read your own edits (track number, disc, genre, year, composer) from Apple Music's library file.\r\n\
+             read_library={}\r\n\
+             \r\n\
+             ; Full path of Library.musicdb. Empty = Music\\Apple Music\\...\\Library.musicdb in your Music folder.\r\n\
+             library_path={}\r\n",
+            self.online_lookup, self.debug_log, self.country, self.app_filter, self.read_library, self.library_path
         );
         if let Err(e) = fs::write(path, text) {
             log_error(&format!("could not save settings: {e}"));
@@ -110,6 +124,55 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// Where Apple Music's library file is: the configured path, else the usual place.
+    pub fn library_file(&self) -> Option<PathBuf> {
+        if !self.library_path.is_empty() {
+            return Some(PathBuf::from(&self.library_path));
+        }
+        let base = music_folder()?.join("Apple Music");
+        let usual = base
+            .join("Apple Music Library.musiclibrary")
+            .join("Library.musicdb");
+        if usual.is_file() {
+            return Some(usual);
+        }
+        // A library with another name: any *.musiclibrary folder holding Library.musicdb.
+        fs::read_dir(&base)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("musiclibrary"))
+            })
+            .map(|p| p.join("Library.musicdb"))
+            .find(|p| p.is_file())
+    }
+}
+
+/// The user's Music folder, wherever it has been moved to.
+#[cfg(windows)]
+fn music_folder() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Music, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Music, KNOWN_FOLDER_FLAG(0), None) {
+            let path = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if let Some(path) = path {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Music"))
+}
+
+#[cfg(not(windows))]
+fn music_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Music"))
+}
+
 /// Folder for all files: next to the .exe (portable), or `%LOCALAPPDATA%\NowPlayingTracker`
 /// when that folder isn't writable (for example inside Program Files).
 pub fn data_dir(exe: &Path) -> PathBuf {
@@ -135,7 +198,12 @@ mod tests {
     #[test]
     fn parses_ini() {
         let mut s = Settings::default();
-        s.apply_ini("\u{feff}; c\r\nonline_lookup = off\r\nDEBUG_LOG=1\r\ncountry=TW\r\napp_filter=\r\njunk\r\n");
+        s.apply_ini(
+            "\u{feff}; c\r\nonline_lookup = off\r\nDEBUG_LOG=1\r\ncountry=TW\r\napp_filter=\r\njunk\r\n\
+             read_library=no\r\nlibrary_path=\"C:\\x\\Library.musicdb\"\r\n",
+        );
+        assert!(!s.read_library);
+        assert_eq!(s.library_path, "C:\\x\\Library.musicdb");
         assert!(!s.online_lookup);
         assert!(s.debug_log);
         assert_eq!(s.country, "tw");

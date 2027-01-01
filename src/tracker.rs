@@ -21,6 +21,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use crate::lookup::{self, Response};
 use crate::matching::Request;
 use crate::model::{NowPlaying, PlayState, RawMedia, TrackInfo};
+use crate::musicdb::{LibTrack, Library};
 use crate::settings::Settings;
 use crate::store::Store;
 use crate::util::{self, local_now_string, lock, log_debug, log_error, now_ticks, TICKS_PER_SEC};
@@ -54,6 +55,8 @@ pub struct Core {
     pub settings_path: std::path::PathBuf,
     pub store: Store,
     pub tracking_paused: bool,
+    /// How the library file is doing, for the tray menu ("1185 songs", "not found", …).
+    pub library_status: String,
     key: Option<String>,
     timeline: Timeline,
     playing: bool,
@@ -69,6 +72,7 @@ impl Core {
             settings_path,
             store,
             tracking_paused: false,
+            library_status: String::new(),
             key: None,
             timeline: Timeline::default(),
             playing: false,
@@ -135,8 +139,15 @@ impl Core {
     fn apply(&mut self, snap: Snapshot) -> Option<Request> {
         let mut reason: Option<&str> = None;
         let mut new_track = false;
+        let Snapshot {
+            aumid,
+            media,
+            status,
+            timeline,
+            library,
+        } = snap;
 
-        let Some(aumid) = snap.aumid else {
+        let Some(aumid) = aumid else {
             // Apple Music is gone: keep the last song, mark it closed.
             if self
                 .now
@@ -152,15 +163,32 @@ impl Core {
             return None;
         };
 
-        if let Some(raw) = snap.media {
+        if let Some(raw) = media {
             let key = raw.key();
-            if !raw.is_placeholder() && self.key.as_deref() != Some(key.as_str()) {
+            if raw.is_placeholder() {
+                // nothing loaded in Apple Music
+            } else if self.key.as_deref() == Some(key.as_str()) {
+                // Same song: use the library if it only now has a match (file just
+                // updated, library switched on, or a different file chosen).
+                if let (Some(Ok(l)), Some(np)) = (&library, self.now.as_mut()) {
+                    if !np.track.is_from_library() {
+                        np.track.set_from_library(l);
+                        np.sync_from_track();
+                        reason = Some("library");
+                    }
+                }
+            } else {
                 // Finish the previous song with the position it reached.
                 if self.now.is_some() {
                     self.mark_left();
                     self.save("track change", true);
                 }
                 let mut track = TrackInfo::from_raw(raw);
+                match &library {
+                    Some(Ok(l)) => track.set_from_library(l),
+                    Some(Err(why)) => track.library = why.clone(),
+                    None => track.library = "off".into(),
+                }
                 track.lookup = if self.settings.online_lookup {
                     "pending".into()
                 } else {
@@ -179,7 +207,7 @@ impl Core {
             }
         }
 
-        if let Some(t) = snap.timeline {
+        if let Some(t) = timeline {
             self.timeline = t;
             if let Some(np) = self.now.as_mut() {
                 if t.end > 0 {
@@ -188,7 +216,7 @@ impl Core {
             }
         }
 
-        if let Some(status) = snap.status {
+        if let Some(status) = status {
             let state = match status {
                 Status::Playing => PlayState::Playing,
                 Status::Paused => PlayState::Paused,
@@ -248,13 +276,23 @@ impl Core {
                 let m = c.m;
                 t.apple_music_url = m.track_url;
                 t.store_track_id = m.track_id;
-                if t.genre.is_empty() {
-                    t.genre = m.genre;
-                }
                 if t.duration_sec.is_none() {
                     t.duration_sec = m.duration_sec;
                 }
-                if c.same_album {
+                if t.is_from_library() {
+                    // Your own tags win; the store only adds the link.
+                    t.lookup = if c.same_album {
+                        "matched".into()
+                    } else {
+                        format!("song found on another release: {}", m.album)
+                    };
+                    if c.same_album {
+                        t.album_url = m.album_url;
+                    }
+                } else if c.same_album {
+                    if t.genre.is_empty() {
+                        t.genre = m.genre;
+                    }
                     t.lookup = "matched".into();
                     t.track_number = m.track_number.or(t.track_number);
                     t.track_count = m.track_count.or(t.track_count);
@@ -302,6 +340,8 @@ struct Snapshot {
     media: Option<RawMedia>,
     status: Option<Status>,
     timeline: Option<Timeline>,
+    /// Your library entry for the reported song, or why there is none.
+    library: Option<Result<LibTrack, String>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -369,6 +409,7 @@ pub fn spawn(shared: Shared, tx: Sender<Ev>, rx: Receiver<Ev>, on_change: fn()) 
                 ltx,
                 on_change,
                 watched: Vec::new(),
+                library: Library::default(),
             };
             t.run();
         })
@@ -382,6 +423,7 @@ struct Tracker {
     ltx: Sender<Request>,
     on_change: fn(),
     watched: Vec<Watched>,
+    library: Library,
 }
 
 impl Tracker {
@@ -528,14 +570,50 @@ impl Tracker {
         if lock(&self.shared).tracking_paused {
             return;
         }
-        let snap = match self.pick() {
+        let mut snap = match self.pick() {
             None => Snapshot::default(),
             Some(s) => read_session(s, need),
         };
+        if let Some(raw) = &snap.media {
+            let duration = snap.timeline.map(|t| t.end as f64 / TICKS_PER_SEC);
+            snap.library = Some(self.library_entry(raw, duration));
+        }
         let req = lock(&self.shared).apply(snap);
         if let Some(req) = req {
             let _ = self.ltx.send(req);
         }
+    }
+}
+
+impl Tracker {
+    /// Look the reported song up in your library file (re-read if it changed).
+    fn library_entry(
+        &mut self,
+        raw: &RawMedia,
+        duration_sec: Option<f64>,
+    ) -> Result<LibTrack, String> {
+        let (enabled, path) = {
+            let core = lock(&self.shared);
+            (core.settings.read_library, core.settings.library_file())
+        };
+        if !enabled {
+            lock(&self.shared).library_status = "off".into();
+            return Err("off".into());
+        }
+        self.library.refresh(path);
+        lock(&self.shared).library_status = self.library.status.clone();
+        if !self.library.is_loaded() {
+            return Err(format!("library {}", self.library.status));
+        }
+        let found = self.library.find(&raw.title, &raw.artist, duration_sec);
+        log_debug(&match &found {
+            Some(l) => format!(
+                "library match: {:?} / {:?} / {:?}, track {}, disc {}, year {}, genre {:?}",
+                l.title, l.artist, l.album, l.track_number, l.disc_number, l.year, l.genre
+            ),
+            None => format!("library: no entry for {:?}", raw.title),
+        });
+        found.ok_or_else(|| "not in library".to_string())
     }
 }
 

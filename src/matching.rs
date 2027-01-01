@@ -94,7 +94,7 @@ pub fn url_encode(s: &str) -> String {
 }
 
 /// Lowercase letters and digits only, so punctuation and spacing differences don't matter.
-fn norm(s: &str) -> String {
+pub fn norm(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())

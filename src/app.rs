@@ -42,6 +42,8 @@ const ID_LOOKUP: usize = 30;
 const ID_AUTOSTART: usize = 31;
 const ID_PAUSE: usize = 32;
 const ID_DEBUG: usize = 33;
+const ID_LIBRARY: usize = 34;
+const ID_CHOOSE_LIBRARY: usize = 35;
 const ID_EXIT: usize = 99;
 
 struct App {
@@ -285,7 +287,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn show_menu() {
     let a = app();
-    let (header, detail, has_link, lookup_on, paused, debug_on) = {
+    let (header, detail, has_link, lookup_on, paused, debug_on, library_on, library_status) = {
         let core = lock(&a.shared);
         let (header, detail, has_link) = match &core.now {
             None => ("Waiting for Apple Music…".to_string(), String::new(), false),
@@ -296,12 +298,13 @@ fn show_menu() {
                     parts.push(t.album.clone());
                 }
                 if let Some(n) = t.track_number {
-                    parts.push(match t.disc_count {
-                        Some(d) if d > 1 => {
-                            format!("disc {} track {n}", t.disc_number.unwrap_or(1))
-                        }
+                    parts.push(match t.disc_number {
+                        Some(d) if d > 1 => format!("disc {d} track {n}"),
                         _ => format!("track {n}"),
                     });
+                }
+                if !t.genre.is_empty() {
+                    parts.push(t.genre.clone());
                 }
                 parts.push(format!("{} \u{00B7} {}", np.state.label(), np.position));
                 if let Some(d) = t.duration_sec {
@@ -324,6 +327,8 @@ fn show_menu() {
             core.settings.online_lookup,
             core.tracking_paused,
             core.settings.debug_log,
+            core.settings.read_library,
+            core.library_status.clone(),
         )
     };
 
@@ -358,6 +363,16 @@ fn show_menu() {
         );
         add(MF_STRING, ID_OPEN_FOLDER, "Open data folder");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(
+            MF_STRING | check(library_on),
+            ID_LIBRARY,
+            &if library_on && !library_status.is_empty() {
+                format!("Use my library edits (library: {library_status})")
+            } else {
+                "Use my library edits (track #, disc, genre, year)".to_string()
+            },
+        );
+        add(MF_STRING, ID_CHOOSE_LIBRARY, "Choose library file…");
         add(
             MF_STRING | check(lookup_on),
             ID_LOOKUP,
@@ -468,9 +483,64 @@ fn on_command(id: usize) {
             drop(core);
             let _ = a.tx.send(Ev::Refresh); // log the current state right away
         }
+        ID_LIBRARY => {
+            let mut core = lock(&a.shared);
+            core.settings.read_library = !core.settings.read_library;
+            core.settings.save(&core.settings_path);
+            drop(core);
+            let _ = a.tx.send(Ev::Refresh);
+        }
+        ID_CHOOSE_LIBRARY => {
+            let current = lock(&a.shared).settings.library_file();
+            if let Some(path) = choose_library_file(current.as_deref()) {
+                let mut core = lock(&a.shared);
+                core.settings.library_path = path;
+                core.settings.read_library = true;
+                core.settings.save(&core.settings_path);
+                drop(core);
+                let _ = a.tx.send(Ev::Refresh);
+            }
+        }
         ID_EXIT => save_and_quit("exit"),
         _ => {}
     }
+}
+
+/// Standard "Open" dialog for Library.musicdb. Returns the chosen path.
+fn choose_library_file(current: Option<&std::path::Path>) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let filter: Vec<u16> =
+        "Apple Music library (Library.musicdb)\0Library.musicdb;*.musicdb\0All files\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let mut file = [0u16; 1024];
+    let dir = current
+        .and_then(|p| p.parent())
+        .map(|d| HSTRING::from(d.as_os_str()))
+        .unwrap_or_default();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd(),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrInitialDir: if dir.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(dir.as_ptr())
+        },
+        lpstrTitle: w!("Choose Apple Music's Library.musicdb"),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        return None;
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    Some(String::from_utf16_lossy(&file[..len]))
 }
 
 fn open(target: &str) {

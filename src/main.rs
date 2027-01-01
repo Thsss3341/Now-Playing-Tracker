@@ -7,6 +7,7 @@
 
 mod matching;
 mod model;
+mod musicdb;
 mod settings;
 mod store;
 mod util;

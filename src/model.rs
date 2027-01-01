@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use crate::musicdb::LibTrack;
 use crate::util::fmt_duration;
 
 /// Fields exactly as Windows reported them, kept for troubleshooting.
@@ -45,11 +46,14 @@ pub struct TrackInfo {
     pub disc_count: Option<u32>,
     pub duration_sec: Option<f64>,
     pub genre: String,
+    pub composer: String,
     pub release_year: Option<i32>,
     pub apple_music_url: Option<String>,
     pub album_url: Option<String>,
     pub store_track_id: Option<u64>,
-    /// "off", "pending", "matched", "not found" or "error: …"
+    /// Your library entry: "matched", "not in library", "off", or why it couldn't be read.
+    pub library: String,
+    /// Online store lookup: "off", "pending", "matched", "not found" or "error: …"
     pub lookup: String,
     /// True when artist and album were separated from a combined "Artist — Album" field.
     pub artist_album_split: bool,
@@ -94,12 +98,39 @@ impl TrackInfo {
         }
     }
 
+    /// Use your own library details; they describe the song as you tagged it.
+    pub fn set_from_library(&mut self, l: &LibTrack) {
+        let nz = |n: u32| (n > 0).then_some(n);
+        self.library = "matched".into();
+        self.title = l.title.clone();
+        self.artist = l.artist.clone();
+        self.album = l.album.clone();
+        self.album_artist = l.album_artist.clone();
+        self.genre = l.genre.clone();
+        self.composer = l.composer.clone();
+        self.track_number = nz(l.track_number);
+        self.disc_number = nz(l.disc_number);
+        self.release_year = nz(l.year).map(|y| y as i32);
+        if self.duration_sec.is_none() && l.duration_ms > 0 {
+            self.duration_sec = Some(l.duration_ms as f64 / 1000.0);
+        }
+    }
+
+    pub fn is_from_library(&self) -> bool {
+        self.library == "matched"
+    }
+
     /// Text to paste into Apple Music's search box.
     pub fn search_text(&self) -> String {
-        if self.artist.is_empty() {
+        let other = if self.artist.is_empty() {
+            &self.album
+        } else {
+            &self.artist
+        };
+        if other.is_empty() {
             self.title.clone()
         } else {
-            format!("{} {}", self.title, self.artist)
+            format!("{} {}", self.title, other)
         }
     }
 }
@@ -189,10 +220,15 @@ impl NowPlaying {
 
     /// One-line summary for the tray tooltip / menu.
     pub fn summary(&self) -> String {
-        if self.artist.is_empty() {
+        let other = if self.artist.is_empty() {
+            &self.album
+        } else {
+            &self.artist
+        };
+        if other.is_empty() {
             self.title.clone()
         } else {
-            format!("{} \u{2014} {}", self.title, self.artist)
+            format!("{} \u{2014} {}", self.title, other)
         }
     }
 
@@ -293,6 +329,36 @@ mod tests {
         assert_eq!(t.artist, "never young beach");
         assert_eq!(t.album, "サイダーのように言葉が湧き上がる");
         assert_eq!(t.album_artist, "never young beach");
+    }
+
+    #[test]
+    fn library_details_replace_reported_ones() {
+        // Windows reported only the album (the song has no artist).
+        let raw = RawMedia {
+            title: "Best Party".into(),
+            artist: "Fantastic Days".into(),
+            ..Default::default()
+        };
+        let mut t = TrackInfo::from_raw(raw);
+        assert_eq!(t.artist, "Fantastic Days");
+        t.set_from_library(&LibTrack {
+            title: "Best Party".into(),
+            album: "Fantastic Days".into(),
+            genre: "Anime".into(),
+            track_number: 5,
+            disc_number: 1,
+            ..Default::default()
+        });
+        assert!(t.is_from_library());
+        assert_eq!(
+            (t.artist.as_str(), t.album.as_str(), t.genre.as_str()),
+            ("", "Fantastic Days", "Anime")
+        );
+        assert_eq!(
+            (t.track_number, t.disc_number, t.release_year),
+            (Some(5), Some(1), None)
+        );
+        assert_eq!(t.search_text(), "Best Party Fantastic Days");
     }
 
     #[test]
