@@ -1,0 +1,7 @@
+/target
+*.exe
+now_playing.json
+now_playing.json.tmp
+history.csv
+settings.ini
+debug*.log
