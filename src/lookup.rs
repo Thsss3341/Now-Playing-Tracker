@@ -12,14 +12,14 @@ use windows::Foundation::{AsyncStatus, Uri};
 use windows::Web::Http::HttpClient;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-use crate::matching::{best_match, url_encode, Match, Request};
+use crate::matching::{best_match, search_urls, Candidate, Request};
 use crate::tracker::Ev;
 use crate::util::{log_debug, log_error};
 
 pub struct Response {
     pub key: String,
     /// Ok(None) = nothing matched well enough.
-    pub result: Result<Option<Match>, String>,
+    pub result: Result<Option<Candidate>, String>,
 }
 
 const MIN_GAP: Duration = Duration::from_secs(3); // the API allows ~20 requests/minute
@@ -30,6 +30,12 @@ pub fn spawn(rx: Receiver<Request>, reply: Sender<Ev>) {
         .name("lookup".into())
         .spawn(move || run(rx, reply))
         .ok();
+}
+
+enum Outcome {
+    Done(Result<Option<Candidate>, String>),
+    /// A newer song came in; drop this one.
+    Superseded(Request),
 }
 
 fn run(rx: Receiver<Request>, reply: Sender<Ev>) {
@@ -43,10 +49,18 @@ fn run(rx: Receiver<Request>, reply: Sender<Ev>) {
             return;
         }
     };
-    let mut cache: HashMap<String, Option<Match>> = HashMap::new();
+    let mut cache: HashMap<String, Option<Candidate>> = HashMap::new();
     let mut last = Instant::now() - MIN_GAP;
+    let mut next: Option<Request> = None;
 
-    while let Ok(mut req) = rx.recv() {
+    loop {
+        let mut req = match next.take() {
+            Some(r) => r,
+            None => match rx.recv() {
+                Ok(r) => r,
+                Err(_) => return,
+            },
+        };
         // Songs skipped quickly: only the newest request matters.
         while let Ok(newer) = rx.try_recv() {
             req = newer;
@@ -55,53 +69,68 @@ fn run(rx: Receiver<Request>, reply: Sender<Ev>) {
         let result = if let Some(hit) = cache.get(&cache_key) {
             Ok(hit.clone())
         } else {
-            let wait = MIN_GAP.saturating_sub(last.elapsed());
-            thread::sleep(wait);
-            last = Instant::now();
-            let r = find(&client, &req);
-            if let Ok(m) = &r {
-                cache.insert(cache_key, m.clone());
+            match find(&client, &req, &rx, &mut last) {
+                Outcome::Superseded(newer) => {
+                    next = Some(newer);
+                    continue;
+                }
+                Outcome::Done(r) => {
+                    if let Ok(c) = &r {
+                        cache.insert(cache_key, c.clone());
+                    }
+                    r
+                }
             }
-            r
         };
-        if reply
-            .send(Ev::Lookup(Box::new(Response {
-                key: req.key,
-                result,
-            })))
-            .is_err()
-        {
+        let resp = Response {
+            key: req.key,
+            result,
+        };
+        if reply.send(Ev::Lookup(Box::new(resp))).is_err() {
             return;
         }
     }
 }
 
-fn find(client: &HttpClient, req: &Request) -> Result<Option<Match>, String> {
-    // Try the most specific search first, then a looser one.
-    let mut terms = vec![format!("{} {}", req.title, req.artist)];
-    if !req.album.is_empty() {
-        terms.insert(0, format!("{} {} {}", req.title, req.artist, req.album));
-    }
+/// Try each search until one finds the song on the reported album. If only other
+/// releases turn up, the best of those is returned.
+fn find(client: &HttpClient, req: &Request, rx: &Receiver<Request>, last: &mut Instant) -> Outcome {
+    let mut best: Option<Candidate> = None;
     let mut last_err = None;
-    for term in terms {
-        let url = format!(
-            "https://itunes.apple.com/search?media=music&entity=song&limit=25&country={}&term={}",
-            req.country,
-            url_encode(term.trim())
-        );
+    for url in search_urls(req) {
+        if let Ok(mut newer) = rx.try_recv() {
+            while let Ok(n) = rx.try_recv() {
+                newer = n;
+            }
+            return Outcome::Superseded(newer);
+        }
+        thread::sleep(MIN_GAP.saturating_sub(last.elapsed()));
+        *last = Instant::now();
         log_debug(&format!("lookup: {url}"));
         match http_get(client, &url) {
             Ok(body) => {
-                if let Some(m) = best_match(&body, req) {
-                    return Ok(Some(m));
+                if let Some(c) = best_match(&body, req) {
+                    log_debug(&format!(
+                        "lookup candidate: {} / {} (score {}, same album: {})",
+                        c.m.artist, c.m.album, c.score, c.same_album
+                    ));
+                    if c.same_album {
+                        return Outcome::Done(Ok(Some(c)));
+                    }
+                    if best.as_ref().is_none_or(|b| c.score > b.score) {
+                        best = Some(c);
+                    }
                 }
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                log_debug(&format!("lookup failed: {e}"));
+                last_err = Some(e);
+            }
         }
     }
-    match last_err {
-        Some(e) => Err(e),
-        None => Ok(None),
+    match (best, last_err) {
+        (None, Some(e)) => Outcome::Done(Err(e)),
+        (best, _) => Outcome::Done(Ok(best)),
     }
 }
 

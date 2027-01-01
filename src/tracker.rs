@@ -98,6 +98,20 @@ impl Core {
         self.playing = false;
     }
 
+    /// The song is being left for the next one: record whether it finished or was skipped.
+    fn mark_left(&mut self) {
+        let pos = self.position_sec();
+        let Some(np) = self.now.as_mut() else { return };
+        if np.state == PlayState::Playing {
+            let finished = np.track.duration_sec.is_some_and(|d| pos >= d - 3.0);
+            np.state = if finished {
+                PlayState::Finished
+            } else {
+                PlayState::Skipped
+            };
+        }
+    }
+
     /// Write now_playing.json (and the history row when `history` is set).
     pub fn save(&mut self, reason: &str, history: bool) {
         let pos = self.position_sec();
@@ -140,9 +154,10 @@ impl Core {
 
         if let Some(raw) = snap.media {
             let key = raw.key();
-            if !raw.title.trim().is_empty() && self.key.as_deref() != Some(key.as_str()) {
+            if !raw.is_placeholder() && self.key.as_deref() != Some(key.as_str()) {
                 // Finish the previous song with the position it reached.
                 if self.now.is_some() {
+                    self.mark_left();
                     self.save("track change", true);
                 }
                 let mut track = TrackInfo::from_raw(raw);
@@ -229,15 +244,9 @@ impl Core {
         let Some(np) = self.now.as_mut() else { return };
         let t = &mut np.track;
         match resp.result {
-            Ok(Some(m)) => {
-                t.lookup = "matched".into();
-                t.track_number = m.track_number.or(t.track_number);
-                t.track_count = m.track_count.or(t.track_count);
-                t.disc_number = m.disc_number;
-                t.disc_count = m.disc_count;
-                t.release_year = m.release_year;
+            Ok(Some(c)) => {
+                let m = c.m;
                 t.apple_music_url = m.track_url;
-                t.album_url = m.album_url;
                 t.store_track_id = m.track_id;
                 if t.genre.is_empty() {
                     t.genre = m.genre;
@@ -245,10 +254,22 @@ impl Core {
                 if t.duration_sec.is_none() {
                     t.duration_sec = m.duration_sec;
                 }
-                // Fill gaps, or fix a guessed "Artist — Album" split with the store's names.
-                if t.album.is_empty() || t.artist_album_split {
-                    t.album = m.album;
-                    t.artist = m.artist;
+                if c.same_album {
+                    t.lookup = "matched".into();
+                    t.track_number = m.track_number.or(t.track_number);
+                    t.track_count = m.track_count.or(t.track_count);
+                    t.disc_number = m.disc_number;
+                    t.disc_count = m.disc_count;
+                    t.release_year = m.release_year;
+                    t.album_url = m.album_url;
+                    // Only fill gaps: what Apple Music reported is what was played.
+                    if t.album.is_empty() {
+                        t.album = m.album;
+                        t.artist = m.artist;
+                    }
+                } else {
+                    // Same song, different release: its track number would mislead.
+                    t.lookup = format!("song found on another release: {}", m.album);
                 }
             }
             Ok(None) => t.lookup = "not found".into(),
@@ -264,6 +285,7 @@ impl Core {
         if !self.settings.online_lookup
             || np.track.lookup == "matched"
             || np.track.lookup == "not found"
+            || np.track.lookup.starts_with("song found")
         {
             return None;
         }

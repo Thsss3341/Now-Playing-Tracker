@@ -19,6 +19,12 @@ pub struct RawMedia {
 
 impl RawMedia {
     /// Identity of a song as reported; a change means a new song started.
+    /// Nothing loaded: Apple Music then reports the title "Not Playing" and no artist.
+    pub fn is_placeholder(&self) -> bool {
+        let title = self.title.trim();
+        title.is_empty() || (title == "Not Playing" && self.artist.trim().is_empty())
+    }
+
     pub fn key(&self) -> String {
         format!(
             "{}\u{1f}{}\u{1f}{}",
@@ -73,7 +79,12 @@ impl TrackInfo {
             title: raw.title.trim().to_string(),
             artist,
             album,
-            album_artist: raw.album_artist.trim().to_string(),
+            // The album artist field comes combined the same way.
+            album_artist: if split {
+                split_artist_album(&raw.album_artist, "").0
+            } else {
+                raw.album_artist.trim().to_string()
+            },
             track_number: pos(raw.track_number),
             track_count: pos(raw.album_track_count),
             genre: raw.genres.first().cloned().unwrap_or_default(),
@@ -101,6 +112,10 @@ pub enum PlayState {
     Stopped,
     /// Apple Music closed (or its media session disappeared).
     Closed,
+    /// Left for the next song after playing to the end.
+    Finished,
+    /// Left for the next song before the end.
+    Skipped,
 }
 
 impl PlayState {
@@ -110,6 +125,8 @@ impl PlayState {
             PlayState::Paused => "paused",
             PlayState::Stopped => "stopped",
             PlayState::Closed => "closed",
+            PlayState::Finished => "finished",
+            PlayState::Skipped => "skipped",
         }
     }
 }
@@ -249,6 +266,33 @@ mod tests {
         // Plain hyphen is not treated as a separator.
         let (a, _, s) = split_artist_album("Jay-Z - Something", "");
         assert_eq!((a.as_str(), s), ("Jay-Z - Something", false));
+    }
+
+    #[test]
+    fn placeholder_and_album_artist() {
+        let idle = RawMedia {
+            title: "Not Playing".into(),
+            ..Default::default()
+        };
+        assert!(idle.is_placeholder());
+        let song = RawMedia {
+            title: "Not Playing".into(),
+            artist: "Some Band".into(),
+            ..Default::default()
+        };
+        assert!(!song.is_placeholder());
+
+        let combined = "never young beach \u{2014} サイダーのように言葉が湧き上がる".to_string();
+        let raw = RawMedia {
+            title: "シティサイド・ラプソディ".into(),
+            artist: combined.clone(),
+            album_artist: combined,
+            ..Default::default()
+        };
+        let t = TrackInfo::from_raw(raw);
+        assert_eq!(t.artist, "never young beach");
+        assert_eq!(t.album, "サイダーのように言葉が湧き上がる");
+        assert_eq!(t.album_artist, "never young beach");
     }
 
     #[test]

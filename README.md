@@ -56,7 +56,7 @@ All files go in the same folder as the `.exe`. If that folder isn't writable, fo
 }
 ```
 
-**`history.csv`**: one row per song. Columns: played at, title, artist, album, album artist, track #, tracks on album, disc #, duration, last position, last state, genre, year, Apple Music link. The newest row is updated as you listen. If the file is open in Excel, new rows wait in memory and are written once it's closed.
+**`history.csv`**: one row per song. Columns: played at, title, artist, album, album artist, track #, tracks on album, disc #, duration, last position, last state, genre, year, Apple Music link. *Last state* is `finished` or `skipped` for songs you moved past, or `playing` / `paused` / `closed` for the last one. The newest row is updated as you listen. If the file is open in Excel, new rows wait in memory and are written once it's closed.
 
 **`settings.ini`**: the menu toggles, plus:
 - `country=`: the store country for the lookup (`us`, `gb`, `jp`, `tw`, …). Leave it empty to use your Windows region.
@@ -69,7 +69,10 @@ All files go in the same folder as the `.exe`. If that folder isn't writable, fo
 Apple Music reports what it's playing to Windows' media controls, the same feed behind the volume/media pop-up and the lock screen. This feed is exposed through the *System Media Transport Controls* API. The app subscribes to that feed's change events for Apple Music's session and reads title, artist, album, play state and position.
 
 - Apple Music has been seen putting `Artist — Album` into the artist field and leaving the album empty. The app splits that apart and keeps the original text under `track.raw`.
-- Windows usually doesn't provide the track number. With **online lookup** on, each new song is looked up once on Apple's public iTunes Search API to get the track number, disc, year and a direct link. Only the song title, artist and album are sent. Turn it off in the menu to stay fully offline.
+- Windows doesn't provide the track number. With **online lookup** on, each new song is looked up on Apple's public iTunes Search API to get the track number, disc, year and a direct link. Only the song title, artist and album are sent. Turn it off in the menu to stay fully offline.
+  - If a search by title misses, for example with long Japanese titles, the app fetches the album's or the artist's song list and finds the title there.
+  - The album Apple Music reports is always kept. If the store only has the song on a different release, such as a single instead of a soundtrack, you still get the song link, but not that release's track number. `track.lookup` then says `song found on another release: …`.
+- When nothing is loaded, Apple Music reports the title "Not Playing". That placeholder is ignored.
 - A hidden window receives Windows' shutdown, sign-out and sleep notices, and the app writes a final save before it is stopped.
 
 ## Limitations
