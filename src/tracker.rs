@@ -50,7 +50,15 @@ struct Timeline {
 
 /// Everything the UI and the tracker thread share.
 pub struct Core {
+    /// The song Apple Music has loaded.
     pub now: Option<NowPlaying>,
+    /// `now` has actually played. A song Apple Music merely loads (its stale queue at
+    /// start-up, or "next" pressed while paused) doesn't replace the last played song.
+    pub now_played: bool,
+    /// The last song that actually played: shown in the tray, also right after a restart.
+    pub last: Option<NowPlaying>,
+    /// `last` came from now_playing.json at start-up (the previous session).
+    pub last_from_file: bool,
     pub settings: Settings,
     pub settings_path: std::path::PathBuf,
     pub store: Store,
@@ -66,8 +74,12 @@ pub type Shared = Arc<Mutex<Core>>;
 
 impl Core {
     pub fn new(store: Store, settings: Settings, settings_path: std::path::PathBuf) -> Core {
+        let last = store.read_now();
         Core {
             now: None,
+            now_played: false,
+            last_from_file: last.is_some(),
+            last,
             settings,
             settings_path,
             store,
@@ -95,6 +107,15 @@ impl Core {
         pos.max(0) as f64 / TICKS_PER_SEC
     }
 
+    /// Current position of the last played song, for the tray (kept fresh between saves).
+    pub fn last_position_line(&self) -> Option<String> {
+        let mut np = self.last.clone()?;
+        if self.now_played && !self.last_from_file {
+            np.set_position(self.position_sec());
+        }
+        Some(np.position_line())
+    }
+
     /// Pin the extrapolated position, for when playback stops or the app goes away.
     fn freeze_position(&mut self) {
         self.timeline.position = (self.position_sec() * TICKS_PER_SEC) as i64;
@@ -117,17 +138,29 @@ impl Core {
     }
 
     /// Write now_playing.json (and the history row when `history` is set).
+    /// Songs that haven't played yet are not written.
     pub fn save(&mut self, reason: &str, history: bool) {
         let pos = self.position_sec();
-        let Some(np) = self.now.as_mut() else { return };
-        np.set_position(pos);
-        np.updated_at = local_now_string();
-        np.saved_because = reason.to_string();
-        self.store.write_now(np);
-        if history {
-            self.store.update_row(np.csv_row());
+        if let (Some(np), true) = (self.now.as_mut(), self.now_played) {
+            np.set_position(pos);
+            np.updated_at = local_now_string();
+            np.saved_because = reason.to_string();
+            self.store.write_now(np);
+            if history {
+                self.store.update_row(np.csv_row());
+            }
+            self.last = Some(np.clone());
+            self.last_from_file = false;
         }
         self.store.flush();
+    }
+
+    /// The loaded song started playing: from now on it's the last played song.
+    fn mark_played(&mut self) {
+        let Some(np) = self.now.as_mut() else { return };
+        np.started_at = local_now_string();
+        self.store.start_row(np.csv_row());
+        self.now_played = true;
     }
 
     /// Called from the UI thread on shutdown, sleep, or exit.
@@ -138,7 +171,7 @@ impl Core {
 
     fn apply(&mut self, snap: Snapshot) -> Option<Request> {
         let mut reason: Option<&str> = None;
-        let mut new_track = false;
+        let mut started = false;
         let Snapshot {
             aumid,
             media,
@@ -179,7 +212,7 @@ impl Core {
                 }
             } else {
                 // Finish the previous song with the position it reached.
-                if self.now.is_some() {
+                if self.now.is_some() && self.now_played {
                     self.mark_left();
                     self.save("track change", true);
                 }
@@ -195,14 +228,14 @@ impl Core {
                     "off".into()
                 };
                 let np = NowPlaying::new(track, aumid.clone(), local_now_string());
-                self.store.start_row(np.csv_row());
                 self.now = Some(np);
+                self.now_played = false;
+                self.playing = false;
                 self.key = Some(key);
                 self.timeline = Timeline {
                     updated_at: now_ticks(),
                     ..Default::default()
                 };
-                new_track = true;
                 reason = Some("track change");
             }
         }
@@ -237,11 +270,16 @@ impl Core {
             }
         }
 
+        if self.playing && !self.now_played && self.now.is_some() {
+            self.mark_played();
+            started = true;
+            reason.get_or_insert("started playing");
+        }
         if let Some(r) = reason {
             self.save(r, true);
         }
         // Asked after the timeline was read, so the song length can help pick the match.
-        if new_track {
+        if started {
             self.lookup_request()
         } else {
             None
@@ -320,7 +358,8 @@ impl Core {
     /// For a track whose lookup was off or failed, try again (e.g. after it was switched on).
     fn retry_lookup(&mut self) -> Option<Request> {
         let np = self.now.as_mut()?;
-        if !self.settings.online_lookup
+        if !self.now_played
+            || !self.settings.online_lookup
             || np.track.lookup == "matched"
             || np.track.lookup == "not found"
             || np.track.lookup.starts_with("song found")

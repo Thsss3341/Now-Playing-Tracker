@@ -14,11 +14,15 @@ Windows SmartScreen may warn about an unsigned app the first time. Choose *More 
 
 ## Using it
 
-Hover over the tray icon to see the current song. Click it for the menu:
+**After a restart, the last played song is right there.** When the app starts, it shows a Windows notification with the song you were listening to: title, artist, album, track number and where it stopped, e.g. *Stopped at 2:31 / 4:05*. The tray icon's tooltip and menu show the same until you play something new, marked "Last played before restart".
+
+A song only counts once it actually plays. When Apple Music starts, it often loads an old song from its own out-of-date queue; that doesn't replace your real last song unless you play it.
+
+Hover over the tray icon to see the last played song. Click it for the menu:
 
 | Menu item | What it does |
 |---|---|
-| ♪ Song — Artist | The current or last song, with album, track number and position |
+| ♪ Song — Artist | The last played song (the current one while playing), with album, track number, genre and position |
 | Copy title + artist | Copies text to paste into Apple Music's search box |
 | Open song on music.apple.com | Opens the exact song page (needs online lookup) |
 | Open history | Opens `history.csv` (works in Excel) |
@@ -26,6 +30,7 @@ Hover over the tray icon to see the current song. Click it for the menu:
 | Open data folder | Opens the folder holding the files |
 | Use my library edits | Reads your own tags (track #, disc, genre, year, composer) from Apple Music's library file. The label shows the library status |
 | Choose library file… | Pick `Library.musicdb` yourself, if it isn't found automatically |
+| Show last song at startup | Turns the start-up notification on or off |
 | Online lookup | Turns the store lookup (music.apple.com link) on or off |
 | Start with Windows | Runs the app when you sign in (per-user, no admin needed) |
 | Pause tracking | Stops recording until you switch it back on |
@@ -61,6 +66,7 @@ All files go in the same folder as the `.exe`. If that folder isn't writable, fo
 **`history.csv`**: one row per song. Columns: played at, title, artist, album, album artist, track #, tracks on album, disc #, duration, last position, last state, genre, year, Apple Music link. *Last state* is `finished` or `skipped` for songs you moved past, or `playing` / `paused` / `closed` for the last one. The newest row is updated as you listen. If the file is open in Excel, new rows wait in memory and are written once it's closed.
 
 **`settings.ini`**: the menu toggles, plus:
+- `startup_notification=`: show the last played song in a notification when the app starts.
 - `library_path=`: the full path of `Library.musicdb`. Leave it empty to look in `Music\Apple Music\Apple Music Library.musiclibrary\` in your Music folder.
 - `country=`: the store country for the lookup (`us`, `gb`, `jp`, `tw`, …). Leave it empty to use your Windows region.
 - `app_filter=`: which media app to follow. The default is `AppleMusic`.

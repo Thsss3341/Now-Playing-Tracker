@@ -1,7 +1,7 @@
 //! The tray icon, its menu, and the hidden window that receives shutdown notices.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -18,20 +18,23 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON,
+    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::settings::{self, Settings};
 use crate::store::Store;
 use crate::tracker::{Core, Ev, Shared};
-use crate::util::{fmt_duration, lock, log_error, truncate_utf16};
+use crate::util::{lock, log_error, truncate_utf16};
 use crate::{autostart, model, tracker, util};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATE_CHANGED: u32 = WM_APP + 2;
 const PBT_APMSUSPEND: usize = 0x4;
+const TIMER_TRAY_RETRY: usize = 1;
+/// At sign-in the taskbar may not be ready yet: keep trying for ~2 minutes.
+const TRAY_RETRIES: u32 = 40;
 
 const ID_COPY: usize = 10;
 const ID_OPEN_LINK: usize = 11;
@@ -44,6 +47,7 @@ const ID_PAUSE: usize = 32;
 const ID_DEBUG: usize = 33;
 const ID_LIBRARY: usize = 34;
 const ID_CHOOSE_LIBRARY: usize = 35;
+const ID_STARTUP_NOTE: usize = 36;
 const ID_EXIT: usize = 99;
 
 struct App {
@@ -52,6 +56,7 @@ struct App {
     dir: PathBuf,
     exe: PathBuf,
     icon: HICON,
+    big_icon: HICON,
     taskbar_created: u32,
 }
 
@@ -61,6 +66,9 @@ unsafe impl Sync for App {}
 
 static APP: OnceLock<App> = OnceLock::new();
 static HWND_VALUE: AtomicUsize = AtomicUsize::new(0);
+/// The start-up "last played" notification is still to be shown.
+static NOTE_PENDING: AtomicBool = AtomicBool::new(false);
+static TRAY_TRIES: AtomicU32 = AtomicU32::new(0);
 
 fn app() -> &'static App {
     APP.get().expect("app initialised")
@@ -103,7 +111,8 @@ pub fn run() {
     let (tx, rx) = mpsc::channel();
 
     let hinstance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-    let icon = load_tray_icon(hinstance.into());
+    let icon = load_icon(hinstance.into(), SM_CXSMICON, SM_CYSMICON);
+    let big_icon = load_icon(hinstance.into(), SM_CXICON, SM_CYICON);
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let _ = APP.set(App {
         shared: shared.clone(),
@@ -111,6 +120,7 @@ pub fn run() {
         dir,
         exe,
         icon,
+        big_icon,
         taskbar_created,
     });
 
@@ -146,7 +156,12 @@ pub fn run() {
         }
     };
     HWND_VALUE.store(hwnd.0 as usize, Ordering::Relaxed);
-    tray(NIM_ADD);
+    {
+        let core = lock(&shared);
+        let show = core.last_from_file && core.settings.startup_notification;
+        NOTE_PENDING.store(show, Ordering::Relaxed);
+    }
+    add_tray_icon();
 
     tracker::spawn(shared, tx, rx, notify_ui);
 
@@ -174,10 +189,14 @@ fn hwnd() -> HWND {
     HWND(HWND_VALUE.load(Ordering::Relaxed) as *mut _)
 }
 
-fn load_tray_icon(hinstance: windows::Win32::Foundation::HINSTANCE) -> HICON {
+fn load_icon(
+    hinstance: windows::Win32::Foundation::HINSTANCE,
+    w: SYSTEM_METRICS_INDEX,
+    h: SYSTEM_METRICS_INDEX,
+) -> HICON {
     unsafe {
-        let cx = GetSystemMetrics(SM_CXSMICON);
-        let cy = GetSystemMetrics(SM_CYSMICON);
+        let cx = GetSystemMetrics(w);
+        let cy = GetSystemMetrics(h);
         match LoadImageW(
             hinstance,
             PCWSTR(std::ptr::without_provenance(1)), /* icon resource #1 */
@@ -192,41 +211,127 @@ fn load_tray_icon(hinstance: windows::Win32::Foundation::HINSTANCE) -> HICON {
     }
 }
 
+/// The last played song, ready to show: used by the tooltip, the menu and the notification.
+struct Glance {
+    /// Set when the song comes from before a restart: "saved 2027-01-01 22:44".
+    saved: Option<String>,
+    mark: &'static str,
+    summary: String,
+    details: String,
+    /// "Stopped at 2:31 / 4:05", or "playing · 2:31 / 4:05" for this session's song.
+    position: String,
+}
+
+fn glance(core: &Core) -> Option<Glance> {
+    let np = core.last.as_ref()?;
+    let pos = core.last_position_line().unwrap_or_default();
+    let live = !core.last_from_file;
+    let mark = match np.state {
+        model::PlayState::Playing if live => "\u{266A}",
+        model::PlayState::Paused if live => "\u{23F8}",
+        _ if live => "\u{25A0}",
+        _ => "\u{266A}",
+    };
+    let saved = np.updated_at.get(..16).unwrap_or(&np.updated_at);
+    Some(Glance {
+        saved: (!live).then(|| format!("saved {saved}")),
+        mark,
+        summary: np.summary(),
+        details: np.details_line(),
+        position: if live {
+            format!("{} \u{00B7} {pos}", np.state.label())
+        } else {
+            format!("Stopped at {pos}")
+        },
+    })
+}
+
+fn join_lines(lines: impl IntoIterator<Item = String>) -> String {
+    lines
+        .into_iter()
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn tooltip_text() -> String {
     let core = lock(&app().shared);
-    if core.tracking_paused {
-        return "Now Playing Tracker (paused)".into();
+    let prefix = if core.tracking_paused {
+        "(tracking paused) "
+    } else {
+        ""
+    };
+    let Some(g) = glance(&core) else {
+        return format!("{prefix}Now Playing Tracker\nNo song played yet");
+    };
+    let first = if g.saved.is_some() {
+        format!("{prefix}Last played: {}", g.summary)
+    } else {
+        format!("{prefix}{} {}", g.mark, g.summary)
+    };
+    join_lines([first, g.details, g.position])
+}
+
+fn base_nid() -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd(),
+        uID: 1,
+        ..Default::default()
     }
-    match &core.now {
-        None => "Now Playing Tracker\nWaiting for Apple Music…".into(),
-        Some(np) => {
-            let mark = match np.state {
-                model::PlayState::Playing => "\u{266A}",
-                model::PlayState::Paused => "\u{23F8}",
-                _ => "\u{25A0}",
-            };
-            format!("{mark} {}", np.summary())
+}
+
+fn tray(action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) -> bool {
+    let mut nid = base_nid();
+    if action != NIM_DELETE {
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = app().icon;
+        let tip = truncate_utf16(&tooltip_text(), nid.szTip.len() - 1);
+        nid.szTip[..tip.len()].copy_from_slice(&tip);
+    }
+    unsafe { Shell_NotifyIconW(action, &nid) }.as_bool()
+}
+
+/// Add the tray icon; if the taskbar isn't ready (early at sign-in), retry on a timer.
+fn add_tray_icon() {
+    if tray(NIM_ADD) {
+        unsafe {
+            let _ = KillTimer(hwnd(), TIMER_TRAY_RETRY);
+        }
+        show_startup_note();
+    } else if TRAY_TRIES.fetch_add(1, Ordering::Relaxed) < TRAY_RETRIES {
+        unsafe { SetTimer(hwnd(), TIMER_TRAY_RETRY, 3000, None) };
+    } else {
+        log_error("could not add the tray icon");
+        unsafe {
+            let _ = KillTimer(hwnd(), TIMER_TRAY_RETRY);
         }
     }
 }
 
-fn tray(action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
-    let a = app();
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd(),
-        uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        uCallbackMessage: WM_TRAY,
-        hIcon: a.icon,
-        ..Default::default()
-    };
-    if action != NIM_DELETE {
-        let tip = truncate_utf16(&tooltip_text(), nid.szTip.len() - 1);
-        nid.szTip[..tip.len()].copy_from_slice(&tip);
+/// Windows notification with the song from before the restart, shown once at start-up.
+fn show_startup_note() {
+    if !NOTE_PENDING.swap(false, Ordering::Relaxed) {
+        return;
     }
+    let Some(g) = glance(&lock(&app().shared)) else {
+        return;
+    };
+    let mut nid = base_nid();
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    nid.hBalloonIcon = app().big_icon;
+    let title = truncate_utf16("Last played song", nid.szInfoTitle.len() - 1);
+    nid.szInfoTitle[..title.len()].copy_from_slice(&title);
+    let when = format!("{} \u{00B7} {}", g.position, g.saved.unwrap_or_default());
+    let body = truncate_utf16(
+        &join_lines([g.summary, g.details, when]),
+        nid.szInfo.len() - 1,
+    );
+    nid.szInfo[..body.len()].copy_from_slice(&body);
     unsafe {
-        let _ = Shell_NotifyIconW(action, &nid);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -276,9 +381,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             PostQuitMessage(0);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_TRAY_RETRY => {
+            add_tray_icon();
+            LRESULT(0)
+        }
         m if m == a.taskbar_created && m != 0 => {
-            // Explorer restarted: the tray icon must be added again.
-            tray(NIM_ADD);
+            // Explorer restarted (or just became ready): the tray icon must be added again.
+            add_tray_icon();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -287,48 +396,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn show_menu() {
     let a = app();
-    let (header, detail, has_link, lookup_on, paused, debug_on, library_on, library_status) = {
+    let (song, has_link, lookup_on, paused, debug_on, library_on, library_status, note_on) = {
         let core = lock(&a.shared);
-        let (header, detail, has_link) = match &core.now {
-            None => ("Waiting for Apple Music…".to_string(), String::new(), false),
-            Some(np) => {
-                let t = &np.track;
-                let mut parts = Vec::new();
-                if !t.album.is_empty() {
-                    parts.push(t.album.clone());
-                }
-                if let Some(n) = t.track_number {
-                    parts.push(match t.disc_number {
-                        Some(d) if d > 1 => format!("disc {d} track {n}"),
-                        _ => format!("track {n}"),
-                    });
-                }
-                if !t.genre.is_empty() {
-                    parts.push(t.genre.clone());
-                }
-                parts.push(format!("{} \u{00B7} {}", np.state.label(), np.position));
-                if let Some(d) = t.duration_sec {
-                    parts
-                        .last_mut()
-                        .unwrap()
-                        .push_str(&format!(" / {}", fmt_duration(d)));
-                }
-                (
-                    format!("\u{266A}  {}", np.summary()),
-                    parts.join("  \u{00B7}  "),
-                    t.apple_music_url.is_some(),
-                )
-            }
-        };
         (
-            header,
-            detail,
-            has_link,
+            glance(&core),
+            core.last
+                .as_ref()
+                .is_some_and(|np| np.track.apple_music_url.is_some()),
             core.settings.online_lookup,
             core.tracking_paused,
             core.settings.debug_log,
             core.settings.read_library,
             core.library_status.clone(),
+            core.settings.startup_notification,
         )
     };
 
@@ -339,9 +419,27 @@ fn show_menu() {
             let _ = AppendMenuW(menu, flags, id, &text);
         };
         let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-        add(MF_STRING | MF_DISABLED, 0, &header);
-        if !detail.is_empty() {
-            add(MF_STRING | MF_DISABLED, 0, &format!("      {detail}"));
+        match &song {
+            None => add(MF_STRING | MF_DISABLED, 0, "No song played yet"),
+            Some(g) => {
+                if let Some(saved) = &g.saved {
+                    add(
+                        MF_STRING | MF_DISABLED,
+                        0,
+                        &format!("Last played before restart ({saved})"),
+                    );
+                }
+                add(
+                    MF_STRING | MF_DISABLED,
+                    0,
+                    &format!("{}  {}", g.mark, g.summary),
+                );
+                for line in [&g.details, &g.position] {
+                    if !line.is_empty() {
+                        add(MF_STRING | MF_DISABLED, 0, &format!("      {line}"));
+                    }
+                }
+            }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(
@@ -373,6 +471,11 @@ fn show_menu() {
             },
         );
         add(MF_STRING, ID_CHOOSE_LIBRARY, "Choose library file…");
+        add(
+            MF_STRING | check(note_on),
+            ID_STARTUP_NOTE,
+            "Show last song at startup",
+        );
         add(
             MF_STRING | check(lookup_on),
             ID_LOOKUP,
@@ -411,7 +514,7 @@ fn on_command(id: usize) {
     match id {
         ID_COPY => {
             let text = lock(&a.shared)
-                .now
+                .last
                 .as_ref()
                 .map(|np| np.track.search_text());
             if let Some(t) = text {
@@ -420,7 +523,7 @@ fn on_command(id: usize) {
         }
         ID_OPEN_LINK => {
             let url = lock(&a.shared)
-                .now
+                .last
                 .as_ref()
                 .and_then(|np| np.track.apple_music_url.clone());
             if let Some(u) = url {
@@ -500,6 +603,11 @@ fn on_command(id: usize) {
                 drop(core);
                 let _ = a.tx.send(Ev::Refresh);
             }
+        }
+        ID_STARTUP_NOTE => {
+            let mut core = lock(&a.shared);
+            core.settings.startup_notification = !core.settings.startup_notification;
+            core.settings.save(&core.settings_path);
         }
         ID_EXIT => save_and_quit("exit"),
         _ => {}
