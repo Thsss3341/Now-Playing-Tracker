@@ -48,6 +48,15 @@ impl Store {
         &self.history_path
     }
 
+    /// The song saved by the previous run (after a restart), if any.
+    pub fn read_now(&self) -> Option<NowPlaying> {
+        let bytes = fs::read(&self.now_path).ok()?;
+        let np: NowPlaying = serde_json::from_slice(&bytes)
+            .map_err(|e| log_error(&format!("could not read now_playing.json: {e}")))
+            .ok()?;
+        (!np.title.is_empty()).then_some(np)
+    }
+
     pub fn write_now(&self, np: &NowPlaying) {
         let result = (|| -> std::io::Result<()> {
             let json = serde_json::to_vec_pretty(np)?;

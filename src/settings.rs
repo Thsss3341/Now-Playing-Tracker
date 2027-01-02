@@ -19,6 +19,8 @@ pub struct Settings {
     pub read_library: bool,
     /// Full path of Library.musicdb. Empty = look in the usual place.
     pub library_path: String,
+    /// Show a Windows notification with the last played song when the app starts.
+    pub startup_notification: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +32,7 @@ impl Default for Settings {
             app_filter: "AppleMusic".into(),
             read_library: true,
             library_path: String::new(),
+            startup_notification: true,
         }
     }
 }
@@ -68,6 +71,7 @@ impl Settings {
                 "app_filter" if !v.is_empty() => self.app_filter = v.to_string(),
                 "read_library" => self.read_library = b,
                 "library_path" => self.library_path = v.trim_matches('"').to_string(),
+                "startup_notification" => self.startup_notification = b,
                 _ => {}
             }
         }
@@ -93,8 +97,17 @@ impl Settings {
              read_library={}\r\n\
              \r\n\
              ; Full path of Library.musicdb. Empty = Music\\Apple Music\\...\\Library.musicdb in your Music folder.\r\n\
-             library_path={}\r\n",
-            self.online_lookup, self.debug_log, self.country, self.app_filter, self.read_library, self.library_path
+             library_path={}\r\n\
+             \r\n\
+             ; Show a Windows notification with the last played song when the app starts.\r\n\
+             startup_notification={}\r\n",
+            self.online_lookup,
+            self.debug_log,
+            self.country,
+            self.app_filter,
+            self.read_library,
+            self.library_path,
+            self.startup_notification
         );
         if let Err(e) = fs::write(path, text) {
             log_error(&format!("could not save settings: {e}"));

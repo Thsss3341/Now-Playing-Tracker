@@ -1,12 +1,13 @@
 //! What gets recorded about a song.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::musicdb::LibTrack;
 use crate::util::fmt_duration;
 
 /// Fields exactly as Windows reported them, kept for troubleshooting.
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct RawMedia {
     pub title: String,
     pub artist: String,
@@ -34,7 +35,8 @@ impl RawMedia {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackInfo {
     pub title: String,
     pub artist: String,
@@ -135,11 +137,12 @@ impl TrackInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlayState {
     Playing,
     Paused,
+    #[default]
     Stopped,
     /// Apple Music closed (or its media session disappeared).
     Closed,
@@ -163,7 +166,8 @@ impl PlayState {
 }
 
 /// Contents of now_playing.json.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NowPlaying {
     pub title: String,
     pub artist: String,
@@ -187,7 +191,7 @@ impl NowPlaying {
             title: track.title.clone(),
             artist: track.artist.clone(),
             album: track.album.clone(),
-            state: PlayState::Playing,
+            state: PlayState::Stopped,
             position: String::new(),
             duration: String::new(),
             position_sec: 0.0,
@@ -229,6 +233,34 @@ impl NowPlaying {
             self.title.clone()
         } else {
             format!("{} \u{2014} {}", self.title, other)
+        }
+    }
+
+    /// "Album · disc 2 track 5 · Genre" for the tray menu and notification.
+    pub fn details_line(&self) -> String {
+        let t = &self.track;
+        let mut parts = Vec::new();
+        // Show the album here unless the summary line already shows it (no artist).
+        if !t.album.is_empty() && !self.artist.is_empty() {
+            parts.push(t.album.clone());
+        }
+        if let Some(n) = t.track_number {
+            parts.push(match t.disc_number {
+                Some(d) if d > 1 => format!("disc {d} track {n}"),
+                _ => format!("track {n}"),
+            });
+        }
+        if !t.genre.is_empty() {
+            parts.push(t.genre.clone());
+        }
+        parts.join(" \u{00B7} ")
+    }
+
+    /// "2:31 / 4:05" (or just "2:31" when the length is unknown).
+    pub fn position_line(&self) -> String {
+        match self.track.duration_sec {
+            Some(d) => format!("{} / {}", fmt_duration(self.position_sec), fmt_duration(d)),
+            None => fmt_duration(self.position_sec),
         }
     }
 
@@ -359,6 +391,35 @@ mod tests {
             (Some(5), Some(1), None)
         );
         assert_eq!(t.search_text(), "Best Party Fantastic Days");
+    }
+
+    #[test]
+    fn saved_file_reads_back() {
+        let raw = RawMedia {
+            title: "Feel".into(),
+            artist: "Hitsujibungaku \u{2014} Silent Witch".into(),
+            ..Default::default()
+        };
+        let mut t = TrackInfo::from_raw(raw);
+        t.track_number = Some(1);
+        t.genre = "Anime".into();
+        t.duration_sec = Some(245.0);
+        let mut np = NowPlaying::new(t, "app".into(), "2027-01-01 22:44:14".into());
+        np.state = PlayState::Paused;
+        np.set_position(151.0);
+        let back: NowPlaying = serde_json::from_str(&serde_json::to_string(&np).unwrap()).unwrap();
+        assert_eq!(back.summary(), "Feel \u{2014} Hitsujibungaku");
+        assert_eq!(
+            back.details_line(),
+            "Silent Witch \u{00B7} track 1 \u{00B7} Anime"
+        );
+        assert_eq!(back.position_line(), "2:31 / 4:05");
+        assert_eq!(back.state, PlayState::Paused);
+        // Older or partial files still load.
+        let old: NowPlaying =
+            serde_json::from_str(r#"{"title":"X","state":"playing","track":{"title":"X"}}"#)
+                .unwrap();
+        assert_eq!(old.title, "X");
     }
 
     #[test]
